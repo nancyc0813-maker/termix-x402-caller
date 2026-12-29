@@ -1,0 +1,1 @@
+{"name":"termix-x402-caller","owner":{"name":"On-chain Data Pass"},"plugins":[{"name":"termix-x402-caller","source":"./","description":"Price-check, pay for and call the TermiX skill safety check and On-chain Data Pass, with the user agreeing to each payment."}]}

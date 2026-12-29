@@ -1,0 +1,10 @@
+{
+  "name": "termix-x402",
+  "productName": "TermiX X402",
+  "version": "1.1.0",
+  "oldestAllowed": "1.1.0",
+  "description": "Calls two x402 APIs listed on TermiX and pays with the user's own Binance Agentic Wallet",
+  "license": "MIT",
+  "type": "module",
+  "main": "app/main.mjs"
+}
