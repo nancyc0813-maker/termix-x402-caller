@@ -2,14 +2,16 @@
 // Runs only when EXE names an installed copy that has these files and an empty file "test-build" in resources/app.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { makeWallet, relay, scan } from "./phone.mjs";
 import { BAW, HASH, U, buy, t, zip } from "./helper.mjs";
 
 const EXE = process.env.EXE, skip = { skip: !EXE, timeout: 270_000 }, wait = (ms) => new Promise((d) => setTimeout(d, ms)), NOTHING = /没有付款|没有扣款/;
 const until = async (f, why = "", ms = 60_000) => { for (const end = Date.now() + ms; Date.now() < end; await wait(60)) { const v = await f(); if (v) return v; } throw new Error(`waited too long: ${why || f}`); };
 async function ui(mode, work, more = {}) {
+  if (more.kind !== null) { mkdirSync(join(t.home, "h"), { recursive: true }); writeFileSync(join(t.home, "h", "wallet.json"), JSON.stringify({ kind: more.kind || "binance" })); } // null = nobody chose a wallet yet
   const env = { ...process.env, X402_TEST: "1", X402_TEST_ORIGIN: t.base, X402_BAW: BAW, X402_HOME: join(t.home, "h"), X402_HIDDEN: "1", FAKE_WALLET: mode, FAKE_STORE: join(t.home, "wallet.json") }; delete env.ELECTRON_RUN_AS_NODE;
   const p = spawn(EXE, ["--remote-debugging-port=0", ...(more.args || [])], { env, stdio: ["ignore", "ignore", "pipe"] }); let err = "", ended = false; p.stderr.on("data", (d) => (err += d)); p.on("exit", () => (ended = true));
   const kill = () => { if (!ended) try { process.platform === "win32" ? execFileSync("taskkill", ["/PID", String(p.pid), "/T", "/F"], { stdio: "ignore" }) : p.kill("SIGKILL"); } catch {} }; process.on("exit", kill);
@@ -21,9 +23,11 @@ async function ui(mode, work, more = {}) {
     const LIVE = "#mid>div:not([inert]),#foot>div:not([inert]),#below>div:not([inert])", text = () => js(`[...document.querySelectorAll("${LIVE}")].map((e) => e.innerText).join("\\n")`);
     const see = async (re, ms) => { let last; try { return await until(async () => re.test((last = await text())) && last, "", ms); } catch { throw new Error(`${re} did not appear. The window says: ${last}`); } };
     const press = async (label, soon) => { if (!soon && /^(确认付款|再试一次)/.test(label)) await wait(800); assert.equal(await js(`(() => { const b = [...document.querySelectorAll("${LIVE}")].flatMap((e) => [...e.querySelectorAll("button")]).find((x) => x.textContent.startsWith(${JSON.stringify(label)})); b?.click(); return !!b; })()`), true, `no button ${label} in: ${await text()}`); };
+    const shot = async (name) => { if (!process.env.SHOTS) return; await wait(1100); writeFileSync(join(process.env.SHOTS, `${name}.png`), Buffer.from((await cmd("Page.captureScreenshot", { format: "png" })).data, "base64")); };
+    const link = () => until(async () => { const f = [...relay.rooms.entries()].find(([, r]) => r.phone === undefined && r.until > Date.now()); return f && `${t.base}/?s=${f[0]}&w=x`; }, "a code to scan");
     const put = (bytes, name) => js(`(() => { const d = new DataTransfer(); d.items.add(new File([new Uint8Array(${JSON.stringify([...bytes])})], ${JSON.stringify(name)})); const i = document.querySelector("#pick"); i.files = d.files; i.dispatchEvent(new Event("change")); })()`);
     await js(`window.seen = []; new MutationObserver(() => { const n = document.querySelectorAll("#rail .did").length; if (seen.at(-1) !== n) seen.push(n); }).observe(document.querySelector("#rail"), { subtree: true, attributes: true })`); const steps = async () => JSON.stringify(await js(`(() => { const s = window.seen; window.seen = []; return s; })()`)); // which steps were lit, one after another
-    await work({ steps, js, cmd, text, see, press, put, call: async (what, soon) => { if (!soon) { await wait(750); await until(() => js(`performance.now() - document.querySelector("#data").dataset.drawn > 700`), "buttons at rest"); } return js(`document.querySelector("#call-${what}").click()`); }, key: (k) => js(`dispatchEvent(new KeyboardEvent("keydown", { key: "${k}" }))`), rail: () => js(`document.querySelectorAll("#rail .did").length`), home: () => until(() => js(`document.body.className === "home"`), "first screen"), pid: p.pid });
+    await work({ shot, link, steps, js, cmd, text, see, press, put, call: async (what, soon) => { if (!soon) { await wait(750); await until(() => js(`performance.now() - document.querySelector("#data").dataset.drawn > 700`), "buttons at rest"); } return js(`document.querySelector("#call-${what}").click()`); }, key: (k) => js(`dispatchEvent(new KeyboardEvent("keydown", { key: "${k}" }))`), rail: () => js(`document.querySelectorAll("#rail .did").length`), home: () => until(() => js(`document.body.className === "home"`), "first screen"), pid: p.pid });
     assert.deepEqual(wrong, []);
   } finally { kill(); await until(() => ended, "end", 40_000); await until(() => { try { rmSync(join(t.home, "h", "window"), { recursive: true, force: true }); return true; } catch { return false; } }, "files let go", 40_000); }
 }
@@ -68,8 +72,8 @@ test("a press on a screen that just appeared does not pay; odd answers still sho
   t.m.listed = true; t.m.verdict = "malicious"; t.m.answer = { package: { knownRelease: { toString: 1 } }, findings: [null, { file: { toString: 1 }, line: {}, why: [] }, { file: "a.mjs", why: "x" }] }; await call("official"); assert.match(await see(/有毒，别装/), /a\.mjs/);
 }));
 test("the wallet page shows the address and signs out; it is not the list of payments", skip, () => ui("scan", async ({ see, press, js }) => {
-  writeFileSync(join(t.home, "wallet.json.on"), ""); await until(() => js('document.querySelector("#wallet").textContent === "连接币安钱包"'), "start"); await js('document.querySelector("#wallet").click()'); await until(() => js('document.querySelector("#wallet").textContent === "钱包已连接"'), "connected"); await js('document.querySelector("#wallet").click()'); assert.doesNotMatch(await see(/0x1111111111111111111111111111111111111111[\s\S]*退出钱包/), /记录里|0\.003/);
-  await press("退出钱包"); await until(() => js('document.querySelector("#wallet").textContent === "连接币安钱包" && document.body.className'), "signed out"); await wait(800); assert.equal(existsSync(join(t.home, "wallet.json.on")), false); assert.equal(await js('document.querySelector("#wallet").textContent'), "连接币安钱包"); assert.equal(t.paid.length, 0);
+  writeFileSync(join(t.home, "wallet.json.on"), ""); await until(() => js('document.querySelector("#wallet").textContent === "连接钱包"'), "start"); await js('document.querySelector("#wallet").click()'); await until(() => js('document.querySelector("#wallet").textContent === "币安钱包"'), "connected"); await js('document.querySelector("#wallet").click()'); assert.doesNotMatch(await see(/0x1111111111111111111111111111111111111111[\s\S]*退出钱包/), /记录里|0\.003/);
+  await press("退出钱包"); await until(() => js('document.querySelector("#wallet").textContent === "连接钱包" && document.body.className'), "signed out"); await wait(800); assert.equal(existsSync(join(t.home, "wallet.json.on")), false); assert.equal(await js('document.querySelector("#wallet").textContent'), "连接钱包"); assert.equal(t.paid.length, 0);
 }));
 test("an open payment is looked up by itself, without another press", skip, () => ui("ok", async ({ see, call }) => { t.m.drop = true; await call("official"); await see(/先别再付[\s\S]*自动查/); t.m.drop = false; t.m.moved = true; await see(/钱已付/, 45000); assert.equal(t.paid.length, 1); }));
 test("a press on buttons that just moved is asked first", skip, () => ui("ok", async ({ see, press, call, home, js }) => {
@@ -108,3 +112,44 @@ test("a file that is read slowly or not at all never comes back over a payment",
   const bad = Buffer.from("this is no package at all......"); await put(bad, "x.skill"); await see(/正在查/); await press("取消"); await home(); await call("official"); const seen = []; await until(async () => { const x = await text(); seen.push(x); return /没被改过。/.test(x); }, "the answer"); assert.doesNotMatch(seen.join(), /已停下|这不是/); assert.equal(t.paid.length, 1); await press("完成"); await home();
   await js(`window.how = "lost"`); await put(bad, "y.skill"); await see(/这不是 \.skill 文件/);
 }));
+
+// Chinese: a name or number has a space on both sides. Japanese writes QRコード and 3つ without one, so only names count there. Nowhere two spaces
+const TIGHT = (lang) => (lang === 0 ? /.{0,6}(?:(?![年月])[\u4e00-\u9fff][A-Za-z0-9]|[A-Za-z0-9](?![年月日])[\u4e00-\u9fff]).{0,6}/u : /.{0,6}(?:[\u3040-\u30ff\u4e00-\u9fff](?:OKX|Bitget|Binance|TermiX|BNB)|(?:OKX|Bitget|Binance|TermiX|Chain|Wallet)[\u3040-\u30ff\u4e00-\u9fff]).{0,6}| {2,}/u);
+test("the result reads well with and without a release number, in five languages", skip, () => ui("ok", async ({ see, press, call, home, js, text, shot }) => {
+  const say = (i) => js(`(() => { const l = document.getElementById("lang"); l.value = ${i}; l.dispatchEvent(new Event("change")); })()`);
+  for (const [name, pack] of [["with", { knownRelease: "1.19.3" }], ["null", { knownRelease: null, version: null }], ["none", undefined]]) {
+    t.m.answer = pack ? { package: pack } : {}; await call("official"); await see(name === "with" ? /官方发布的 1\.19\.3 版一模一样/ : /官方发布的一模一样/);
+    for (let i = 0; i < 5; i++) { await say(i); await wait(300); const s = await text(); assert.doesNotMatch(s, /release \.|버전 과|公式版 と|的 版|undefined|null/, `${name} ${i}`); assert.equal(s.includes("1.19.3"), name === "with"); assert.equal(s.match(TIGHT(i)), null, `${name} ${i}: ${s.match(TIGHT(i))}`); } await say(0); await wait(900); await shot(`result-${name}`); await press("完成"); await home();
+  }
+}));
+
+// three wallets: every step says what is true for the way that wallet pays, in five languages
+for (const kind of ["binance", "okx", "bitget"]) test(`words of each step ${kind}: only a wallet on the phone speaks of a code to scan`, skip, () => ui("ok", async ({ see, press, call, home, js, text, link }) => {
+  const { TEXT } = await import("../skills/termix-x402-caller/app/i18n.js"), CODE = /二维码|扫码|QR|[Ss]can |스캔|読み取|[Qq]uét/, w = makeWallet(), say = (i) => js(`(() => { const l = document.getElementById("lang"); l.value = ${i}; l.dispatchEvent(new Event("change")); })()`);
+  const langs = async (keys, no) => { for (const i of [1, 2, 3, 4, 0]) { await say(i); await wait(120); const x = await text(); for (const k of keys) assert.ok(x.includes(TEXT[k][i]), `${k} ${i}: ${x}`); if (no) assert.doesNotMatch(x, no); } };
+  let done; t.m.slow = 5000; await call("1"); if (kind !== "binance") { await see(/扫码/); await langs(["openHere"]); const p = scan(await link(), w, { wait: 3000 }); await see(/手机上也是这组数字吗/); await langs(["sameDigits", "sameLead"], CODE); done = p; } await see(/正在开通密钥/); await langs(["opening", "openingSub"], CODE); await see(/密钥拿到了/); await done; await langs(["gotPass"].filter((k) => TEXT[k]), CODE); await press("完成"); await home(); assert.equal(t.paid.length, 1);
+  await js('document.querySelector("#wallet").click()'); await see(kind === "binance" ? /0x[0-9a-fA-F]{40}/ : /付款时用手机扫码/); if (kind !== "binance") assert.doesNotMatch(await text(), /0x[0-9a-f]{6}/i); await langs(["signOutLead", `w_${kind}`], ...(kind === "binance" ? [CODE] : [])); assert.equal(/复制地址/.test(await text()), kind === "binance"); await press("关闭"); await home();
+}, { kind }));
+
+// OKX Wallet and Bitget Wallet
+const NAME = { okx: "欧易 OKX 钱包", bitget: "Bitget 钱包" }, qr = `!!document.querySelector("#mid>div:not([inert]) .scan img")?.naturalWidth`;
+for (const kind of ["okx", "bitget"]) {
+  test(`phone wallet ${kind}: chosen once, scanned, the same digits, paid once, the answer is here; the next call does not ask again`, skip, () => ui("off", async ({ see, press, call, home, js, link, shot, steps, text }) => {
+    const w = makeWallet(); await shot(`${kind}-0`); await steps(); await call("official"); await see(/用哪个钱包付款/); await shot(`${kind}-1`); assert.equal(t.paid.length, 0); await press(NAME[kind]); await see(new RegExp(`用 ?${NAME[kind]}扫码`)); await until(() => js(qr), "the picture of the code"); assert.match(await text(), /0\.003 USD1/); await shot(`${kind}-2`);
+    const phone = scan(await link(), w, { wait: 2500 }); await see(/手机上也是这组数字吗/); const digits = /\d{3} \d{3}/.exec(await text())[0]; await shot(`${kind}-3`); await see(/没被改过。/); assert.equal((await phone).match, digits); assert.equal(t.paid.length, 1); assert.equal(await steps(), "[1,2,3,4,5]"); assert.match(await text(), /已付 0\.003 USD1/); await shot(`${kind}-4`); await press("完成"); await home(); assert.equal(await js('document.querySelector("#wallet").textContent'), NAME[kind]);
+    await call("1"); await see(/扫码/); const two = scan(await link(), w); await see(/密钥拿到了/); await two; assert.equal(t.paid.length, 2); await press("完成"); await home(); await js(`document.querySelector("#records").click()`); await see(/看结果/); await see(/看我的密钥/); await press("关闭"); await home();
+    await js('document.querySelector("#wallet").click()'); assert.doesNotMatch(await see(/付款时用手机扫码/), /0x[0-9a-f]{6}/i); await shot(`${kind}-5`); // whose phone it was, nobody here can prove await press("退出钱包"); await until(() => js('document.querySelector("#wallet").textContent === "连接钱包"'), "signed out"); assert.equal(existsSync(join(t.home, "h", "wallet.json")), false);
+  }, { kind: null }));
+  test(`phone wallet ${kind}: cancel, Esc, declined, too little money and an ended code pay nothing`, skip, () => ui("off", async ({ see, press, call, home, key, js, link, shot }) => {
+    await call("official"); await see(/扫码/); await press("取消"); await home(); await call("official"); await see(/扫码/); await key("Escape"); await home(); await call("official"); await see(/扫码/); const thief = await scan(await link(), makeWallet(), { leave: true }); assert.ok(thief.match); await see(/手机上也是这组数字吗/); await press("取消"); await home(); assert.equal(t.paid.length, 0);
+    await call("official"); await see(/扫码/); await scan(await link(), makeWallet(), { no: "declined" }); await see(/手机上没有按确认/); await shot(`${kind}-6`); await press("再试一次"); await see(/扫码/); await scan(await link(), makeWallet(), { no: "poor", has: {} }); await see(/还差[\s\S]*0\.003 USD1/); await shot(`${kind}-7`); await press("关闭"); await home();
+    await call("official"); await see(/扫码/); await scan(await link(), makeWallet(), { auth: { to: "0x" + "2".repeat(40) } }); await see(/签的内容和你同意的不同/); await press("关闭"); await home(); relay.down = true; await call("official"); await see(/连不上手机扫码用的网页/); relay.down = false; await press("关闭"); await home(); assert.equal(t.paid.length, 0);
+  }, { kind }));
+  test(`phone wallet ${kind}: broken off after signing is never called unpaid`, skip, () => ui("off", async ({ see, press, call, home, link }) => { t.m.drop = true; await call("official"); await see(/扫码/); await scan(await link(), makeWallet()); assert.doesNotMatch(await see(/先别再付/), NOTHING); await press("关闭"); await home(); await call("official"); await see(/先别再付/); assert.equal(t.paid.length, 1); }, { kind }));
+}
+test("phone wallet: change to another one, help for those without a wallet, all in five languages and two sizes", skip, () => ui("off", async ({ see, press, call, js, shot, cmd, home, text }) => {
+  const fits = async (name) => { await wait(900); assert.deepEqual(await js(`[...document.querySelectorAll("#mid>div:not([inert]) *,#foot>div:not([inert]) *,#below>div:not([inert]) *,header *")].filter((e) => { const b = e.getBoundingClientRect(); return b.width && (b.left < -1 || b.right > innerWidth + 1 || (e.closest("#foot,#mid") && b.bottom > innerHeight - 70)); }).map((e) => e.innerText || e.tagName)`), [], name); const tight = (await text()).match(TIGHT(Number(await js('document.getElementById("lang").value')))); assert.equal(tight, null, `${name}: ${tight}`); await shot(name); }, say = (i) => js(`(() => { const l = document.getElementById("lang"); l.value = ${i}; l.dispatchEvent(new Event("change")); })()`);
+  const all = async (name) => { for (const [w, h] of [[1120, 760], [900, 640]]) { await cmd("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 1, mobile: false }); for (let i = 0; i < 5; i++) { await say(i); await fits(`${name}-${w}-${i}`); } } await say(0); };
+  await js('document.querySelector("#wallet").click()'); await see(/扫码，在钱包里确认/); await press("换一个钱包"); await see(/用哪个钱包付款[\s\S]*正在用/); await all("pick"); await press("还没有钱包"); await see(/三步就能开始/); await all("steps"); await press("关闭"); await see(/用哪个钱包付款/); await press("Bitget 钱包"); await see(/选好了/); await press("完成"); await home(); assert.equal(await js('document.querySelector("#wallet").textContent'), "Bitget 钱包"); await all("home");
+  await call("official"); await see(/扫码/); await all("scan"); await press("取消"); await home(); assert.equal(t.paid.length, 0);
+}, { kind: "okx" }));

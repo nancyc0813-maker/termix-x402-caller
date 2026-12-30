@@ -1,8 +1,8 @@
 ---
 name: termix-x402-caller
-description: Price-check, pay for and call two x402 APIs with the user's own Binance Agentic Wallet, after the user agrees to each payment. Use it to check whether the TermiX skills package or a .skill file is safe before installing or running it, and to buy an On-chain Data Pass: an API key that a trading tool uses for live on-chain data (prices, candles, trades, liquidity, holders, contract risk, wallets, trending tokens and WebSocket streams on more than 130 chains).
+description: Price-check, pay for and call two x402 APIs with the user's own wallet (Binance Agentic Wallet, OKX Wallet or Bitget Wallet), after the user agrees to each payment. Use it to check whether the TermiX skills package or a .skill file is safe before installing or running it, and to buy an On-chain Data Pass: an API key that a trading tool uses for live on-chain data (prices, candles, trades, liquidity, holders, contract risk, wallets, trending tokens and WebSocket streams on more than 130 chains).
 license: MIT
-compatibility: Needs Node.js 20 or newer and internet access. Paying needs the Binance Agentic Wallet program (baw) and a wallet with USD1 or U on BNB Chain.
+compatibility: Needs Node.js 20 or newer and internet access. Paying needs a wallet with USD1 or U on BNB Chain - OKX Wallet or Bitget Wallet on a phone, or the Binance Agentic Wallet with its program (baw).
 ---
 
 # TermiX x402 caller
@@ -11,13 +11,13 @@ Run the script in this skill's folder: `node scripts/x402.mjs <command>`. It pri
 
 ## Open the window
 
-If the user has a desktop, install the desktop program for them: run `install.cmd` (Windows) or `bash install.sh` (Mac) in the main folder of this project. It downloads about 150 MB, puts a "TermiX X402" icon on the desktop and opens the program. If `TermiX-X402` is already in their user folder, open that icon instead. Then tell them: press a button; the first time, scan the code with the Binance App and type the 6 characters it shows. The program pays and shows the result by itself, so your work ends there.
+If the user has a desktop, install the desktop program for them: run `install.cmd` (Windows) or `bash install.sh` (Mac) in the main folder of this project. It downloads about 150 MB, puts a "TermiX X402" icon on the desktop and opens the program. If `TermiX-X402` is already in their user folder, open that icon instead. Then tell them: press a button, choose the wallet, and scan the code with that wallet's app. The program pays and shows the result by itself, so your work ends there.
 
 Use the commands below only when there is no desktop, the program does not open, or the user wants you to do it in the chat.
 
 ## Keep it simple for the user
 
-The user may not be technical. Do every step yourself. They do only two things: scan a code with the Binance App (first time only), and say yes or no to a payment.
+The user may not be technical. Do every step yourself. They do only two things: scan a code with their wallet app, and say yes or no to a payment.
 
 - Write one or two short, plain sentences at a time, in their language. Leave out commands, payment codes, JSON, status names and file paths unless they ask.
 - Before paying, say it like this: "Checking the official package costs 0.003 USD1, paid to <full address>. OK?"
@@ -48,6 +48,20 @@ It calls and pays only the APIs written at the top of the script. It cannot pay 
 
 ## Wallet
 
+First ask which wallet they use, once: Binance, OKX or Bitget. Then run `wallet use binance`, `wallet use okx` or `wallet use bitget`. The choice is kept.
+
+### OKX or Bitget
+
+There is nothing to install or sign in to. Each payment is confirmed on the phone:
+
+1. After the yes, `pay <code>` prints a line with `"status":"scan"` and opens a page with the code. Ask the user to scan it with their wallet app. If no page opened, give them the `link`.
+2. When it is scanned, it prints `"status":"scanned"` with six digits. Tell the user the digits. If the phone shows other digits, they must press cancel on the phone.
+3. The command ends with the result. Run it so that you can read these lines while it waits.
+
+`scan_poor`: the wallet does not hold enough; `short` says how much is missing. `scan_declined`, `scan_expired`: nothing was paid. Never send the link to anyone but the user.
+
+### Binance
+
 If the answer is `wallet-needed`:
 
 1. Ask before installing anything. Install with `npm install -g @binance/agentic-wallet`. On Windows write `npm.cmd` instead of `npm`: PowerShell blocks the short form by default. Do not change the execution policy.
@@ -57,10 +71,10 @@ If the answer is `wallet-needed`:
    On `wrong-code`, ask for the code again. On `sign-in-ended`, run `wallet connect` again for a new link.
 5. Run the price check again. Only then is there a payment code.
 
-If the answer is `cannot-pay-yet`, give the user the coin, the amount and the full `walletAddress` to send it to (BNB Chain).
+If the answer is `cannot-pay-yet`, give the user the coin and the amount, on BNB Chain. If there is a `walletAddress`, give it in full as the address to send to; for OKX and Bitget there is none, and the user adds the money in their own wallet app. `fromWallet` in `payments` and `recover` only says who paid that one payment. Never give it to the user as an address to send money to: somebody else may have scanned the code.
 If nothing answers and the user goes online through a proxy, set `NODE_USE_ENV_PROXY=1` together with `HTTPS_PROXY`.
 
-To end the sign-in on this computer: `wallet disconnect`. The money stays in the user's wallet; paying again needs a new scan.
+To end the sign-in on this computer: `wallet disconnect`, for all three wallets. The money stays in the user's wallet; paying again needs a new scan.
 
 If the wallet program is installed but not found, set `X402_BAW` to its `dist/index.js` file.
 Never ask for a private key, seed phrase or password. This tool does not use them.

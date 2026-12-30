@@ -54,3 +54,9 @@ test("a paid result can be looked at again; long ones are cut, others are not gi
   const s = JSON.parse(readFileSync(h("state.json"), "utf8")); s.payments[1].savedIn = join(t.home, "secret.json"); writeFileSync(join(t.home, "secret.json"), '{"verdict":"clean","secret":1}'); writeFileSync(h("results", `${b.paymentId}.json`), '{"verdict":"constructor"}'); writeFileSync(h("state.json"), JSON.stringify(s)); assert.equal((await e.call("result", { id: b.paymentId })).code, "no_result");
   writeFileSync(h("state.json"), "{"); assert.equal((await e.call("result", { id: a.paymentId })).code, "no_result"); assert.equal((await run(["list"])).code, "records_unreadable");
 });
+test("only known addresses open in the browser, whole and unchanged", async () => {
+  const opened = [], e = engine({ open: (u) => opened.push(u) }), id = "a".repeat(43), page = "https://termix-x402.nancy-c0813.workers.dev/";
+  const good = [`${page}?s=${id}&w=okx`, `${page}?s=${id}&w=bitget`, "https://web3.okx.com/download", "https://web3.bitget.com/en/wallet-download", "https://bscscan.com/tx/0x1"]; for (const url of good) assert.equal((await e.call("open", { url })).status, "ok", url); assert.deepEqual(opened, good);
+  for (const url of [`https://evil.test/?s=${id}&w=okx`, `https://termix-x402.nancy-c0813.workers.dev.evil.test/?s=${id}&w=okx`, `${page}?s=${id}&w=other`, `${page}?s=${id}&w=okx&to=1`, `http://termix-x402.nancy-c0813.workers.dev/?s=${id}&w=okx`, "https://web3.okx.com/download/x", "https://okx.com/", "https://me@bscscan.com/", "https://bscscan.com.evil.test/", "javascript:alert(1)", "file:///C:/x", ""]) assert.equal((await e.call("open", { url })).code, "bad_input", url);
+  assert.equal(opened.length, good.length);
+});

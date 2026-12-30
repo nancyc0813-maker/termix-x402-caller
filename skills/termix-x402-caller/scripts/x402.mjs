@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Calls the x402 APIs named below, and only those, and pays from the caller's own Binance Agentic Wallet.
+// Calls the x402 APIs named below, and only those, and pays from the user's own wallet: Binance Agentic Wallet, OKX Wallet or Bitget Wallet.
 // No dependencies, no private keys, no telemetry, no self-update. Every command prints one JSON object.
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -8,6 +8,8 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { idOf, makeComputer, makeSession, toText, WALLETS } from "../app/link.mjs";
+import { signerOf } from "../app/signer.mjs";
 
 // ==== What this tool may call and pay. Nothing outside this block is ever paid. ====
 const SKILL_CHECK = "https://termix-skill-check.nancy-c0813.workers.dev"; // temporary address: change this one line when it moves
@@ -26,6 +28,7 @@ const PRODUCTS = {
 };
 const TERMIX = "https://platform-backend.prod.agent.family/api/v1/x402";
 const BSC_RPC = ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed.bnbchain.org"]; // read only, to see whether a payment went through
+const PHONE_PAGE = "https://termix-x402.nancy-c0813.workers.dev"; // where OKX Wallet and Bitget Wallet sign, and the sealed messages pass
 // ==== End of the block ====
 
 const LOCAL = process.env.X402_TEST === "1" ? process.env.X402_TEST_ORIGIN : null; // tests swap every address for one on this computer
@@ -33,8 +36,8 @@ if (LOCAL !== null && !/^http:\/\/127\.0\.0\.1:\d+$/.test(LOCAL || "")) { consol
 const originOf = (p) => LOCAL || p.origin;
 const fixedUrl = (p, saved) => originOf(p) + p.path + (/\?sha256=[0-9a-f]{64}$/.exec(String(saved))?.[0] ?? ""); // never the address from a file on this computer
 const HOME = process.env.X402_HOME || join(homedir(), ".termix-x402-caller");
-const STATE = join(HOME, "state.json"), BACKUP = join(HOME, "state.backup.json"), LOCK = join(HOME, "lock"), RESULTS = join(HOME, "results"), USED = join(HOME, "used");
-const QUOTE_MS = 10 * 60_000, MAX_TEXT = 20_000, MAX_FILE = 10 * 1024 * 1024, MAX_TERM_SECONDS = 300, MAX_SIGNED_SECONDS = 900, CHAIN_MARGIN = 30, WALLET_MS = LOCAL ? 12_000 : 100_000;
+const STATE = join(HOME, "state.json"), CHOICE = join(HOME, "wallet.json"), BACKUP = join(HOME, "state.backup.json"), LOCK = join(HOME, "lock"), RESULTS = join(HOME, "results"), USED = join(HOME, "used");
+const QUOTE_MS = 10 * 60_000, MAX_TEXT = 20_000, MAX_FILE = 10 * 1024 * 1024, MAX_TERM_SECONDS = 300, MAX_SIGNED_SECONDS = 900, CHAIN_MARGIN = 30, WALLET_MS = LOCAL ? 12_000 : 100_000, SCAN_MS = LOCAL ? Number(process.env.X402_TEST_SCAN_MS || 30_000) : 5 * 60_000;
 const SELF = fileURLToPath(import.meta.url), cmd = (rest) => `node "${SELF}" ${rest}`;
 
 class Stop extends Error { constructor(code, message, more = {}) { super(message); this.code = code; this.more = more; } }
@@ -256,6 +259,40 @@ async function moneyMoved(p) {
   return says.includes("moved") ? "moved" : says.includes(null) ? null : says.every((x) => x === "not") ? "not" : "valid";
 }
 
+// ---- OKX Wallet and Bitget Wallet. The phone opens this tool's page inside the wallet, checks the payment there once more and signs it.
+// Every payment has its own code to scan. This computer keeps only which wallet the user chose. It keeps and shows no address:
+// somebody else may have scanned the code, and money sent to that address would be theirs.
+const NAMES = { binance: "Binance Wallet", okx: "OKX Wallet", bitget: "Bitget Wallet" }, WHAT = { "check-official": "official", "check-hash": "hash", "check-file": "file", "pass-1": "1", "pass-3": "3", "pass-7": "7" }, isAddress = (v) => typeof v === "string" && /^0x[0-9a-f]{40}$/i.test(v);
+function choice() { try { const c = JSON.parse(readFileSync(CHOICE, "utf8")); if (Object.hasOwn(NAMES, c.kind)) return { kind: c.kind, scan: WALLETS.includes(c.kind) }; } catch {} return { kind: null, scan: false }; }
+function choose(kind) { mkdirSync(HOME, { recursive: true, mode: 0o700 }); const tmp = `${CHOICE}.${process.pid}.tmp`; writeFileSync(tmp, JSON.stringify({ kind }), { mode: 0o600 }); renameSync(tmp, CHOICE); }
+const missing = (a, has) => ({ token: tokenName(a.asset), has: shown(has), missing: shown(has < wei(a.amount) ? wei(a.amount) - has : 0n) });
+let cancelled = false; if (process.env.X402_STDIN === "1") process.stdin.on("data", () => { cancelled = true; }).unref(); // the window's "cancel", which counts only until the phone has signed
+async function byPhone({ kind, key, options, resource }) {
+  const { keys, word, pc } = await makeComputer(), id = await idOf(pc), mine = toText(randomBytes(16)), until = Date.now() + SCAN_MS, base = LOCAL || PHONE_PAGE, at = (slot) => `${base}/x/scan/${id}/${slot}`, late = () => new Stop("scan_expired", "Nobody confirmed on the phone in time. Nothing was paid.");
+  const put = async (slot, v, tries = 4) => {
+    for (let i = 0; i < tries; i++) { if (i) await sleep(LOCAL ? 100 : 900); let r = null; try { r = await send(at(slot), { method: "POST", ms: 8_000, headers: { "content-type": "application/json", "x-scan-key": mine }, body: JSON.stringify({ v }) }); } catch {} if (r?.ok || (i && r?.status === 409)) return; if (r?.status === 404 && slot !== "pc") throw late(); } // 409 after a try: that one did arrive
+    throw new Stop("relay_down", "The page for the phone cannot be reached. Nothing was paid.");
+  };
+  const wait = async (slot) => { for (;;) {
+    if (cancelled) throw new Stop("scan_cancelled", "Cancelled on this computer. Nothing was paid."); if (Date.now() > until) throw late();
+    let r = null; try { r = await send(at(slot), { ms: 8_000 }); } catch {} if (r?.status === 200) return parse(r.bytes)?.v; if (r?.status === 404) throw late(); await sleep(LOCAL ? 150 : until - Date.now() > SCAN_MS - 45_000 ? 1_500 : 4_000); // a short break in the connection is no reason to stop
+  } };
+  await put("pc", pc); const link = `${base}/?s=${id}&w=${kind}`, opened = !LOCAL && process.env.X402_NO_OPEN !== "1" && showPage(link);
+  console.error(text({ status: "scan", link, wallet: NAMES[kind], validMinutes: SCAN_MS / 60_000, next: `${opened ? "A page with the code is open in the user's browser now." : "The user opens the link."} They scan the code with their phone and confirm in ${NAMES[kind]}. This command waits for it.` }));
+  try {
+    const phone = await wait("phone"); let s, match; try { s = await makeSession(keys, id, pc, phone); match = await s.match(word); } catch { throw new Stop("signature_mismatch", "The phone's answer cannot be read. Nothing was paid."); }
+    console.error(text({ status: "scanned", match, next: `The phone must show the same digits: ${match}. If not, cancel.` })); const nonce = `0x${randomBytes(32).toString("hex")}`;
+    await put("ask", await s.seal("ask", { what: WHAT[key], pays: options.map((a) => ({ asset: low(a.asset), amount: String(a.amount) })), nonce, word }));
+    const sealed = await wait("answer"); let got; try { got = await s.open("answer", sealed); } catch { throw new Stop("signature_mismatch", "The phone's answer was changed on its way. Nothing was paid."); }
+    if (got?.no === "poor") throw new Stop("scan_poor", "The wallet on the phone does not hold enough. Nothing was paid.", { short: options.map((a) => missing(a, wei(got.has?.[low(a.asset)]))) }); // its address is not shown here: nothing proves it
+    if (got?.no) throw new Stop("scan_declined", "Declined on the phone. Nothing was paid.");
+    const sure = ["asset", "from", "signature", "validAfter", "validBefore"].every((k) => typeof got?.[k] === "string"), a = sure && options.find((x) => low(x.asset) === low(got.asset)), wrong = () => new Stop("signature_mismatch", "What the phone signed is not what was agreed. It was not sent, so nothing was paid."); if (!a || !isAddress(got.from) || !/^0x[0-9a-f]{130}$/i.test(got.signature) || !/^\d{1,12}$/.test(got.validAfter) || !/^\d{1,12}$/.test(got.validBefore)) throw wrong();
+    const from = low(got.from), authorization = { from, to: PAY_TO, value: String(a.amount), validAfter: got.validAfter, validBefore: got.validBefore, nonce }; // put together here, so the phone can only sign this or nothing
+    if (signerOf(low(a.asset), a.extra, authorization, got.signature) !== from) throw wrong();
+    return { a, from, value: b64({ x402Version: 2, ...(resource ? { resource } : {}), accepted: a, payload: { signature: got.signature, authorization } }), tell: async (end) => { try { await put("end", await s.seal("end", { end }), 1); } catch {} } };
+  } catch (e) { await send(at("pc"), { method: "DELETE", ms: 3_000, headers: { "x-scan-key": mine } }).catch(() => {}); throw e; }
+}
+
 // ---- price check
 function readUpload(path) {
   const file = resolve(path); let size;
@@ -276,14 +313,18 @@ async function quote(key, { query = "", upload } = {}) {
   return locked(async () => {
     const s = load(); mayPay(s, product, micros(options[0].amount));
     const offers = options.map((a) => `${shown(a.amount)} ${tokenName(a.asset)}`), needWallet = (reason) => ({ status: "wallet-needed", ...base, price: offers, reason, next: `Tell the user the price. If they want to go on: ${cmd("wallet connect")}  After connecting, run this same command again to get a payment code.` });
-    let wallet; try { wallet = await walletStatus(); } catch (e) { return needWallet(e.message); }
-    if (wallet !== "CONNECTED") return needWallet(`Wallet status: ${wallet}`);
-    const p = await preview(live.terms, options), pick = p.options.find((o) => o.ready);
+    const own = choice(); let pick, p;
+    if (own.scan) pick = { accept: options[0], from: null }; // the phone looks what its wallet holds
+    else {
+      let wallet; try { wallet = await walletStatus(); } catch (e) { return needWallet(e.message); }
+      if (wallet !== "CONNECTED") return needWallet(`Wallet status: ${wallet}`);
+      p = await preview(live.terms, options); pick = p.options.find((o) => o.ready);
+    }
     if (!pick) return { status: "cannot-pay-yet", ...base, price: offers, walletAddress: p.options[0]?.from ?? null, walletSays: p.says, next: `The wallet cannot pay this now; walletSays has its reasons. If the balance is too low, it needs one of these on BNB Chain: ${offers.join(" or ")}. Tell the user, with the full walletAddress to send it to.` };
     for (const [k, q] of Object.entries(s.quotes)) if (q.until < Date.now()) delete s.quotes[k];
     const code = randomBytes(4).toString("hex"), lost = s.payments.find((x) => x.group === product.group && x.status === "paid-no-answer");
-    s.quotes[code] = { key, url, upload: upload ?? null, asset: low(pick.accept.asset), amount: String(pick.accept.amount), matched: /^Matches/.test(checked.termix), until: Date.now() + QUOTE_MS }; save(s);
-    return { status: "confirm-required", ...base, pay: `${shown(pick.accept.amount)} ${tokenName(pick.accept.asset)}`, fromWallet: pick.from, spentTodayUsd: usd(spentToday(s)), dailyLimitUsd: MAX_USD_PER_DAY, validMinutes: 10, ...(lost ? { warning: `An earlier payment was made but its answer was lost: ${lost.id}. Try first: ${cmd(`recover ${lost.id}`)}` } : {}), next: `Nothing is paid yet. Show the user what they get, the amount, the token and the full receiving address. Only after a clear yes: ${cmd(`pay ${code}`)}  Allow the command 7 minutes.` };
+    s.quotes[code] = { key, url, upload: upload ?? null, asset: low(pick.accept.asset), amount: String(pick.accept.amount), ...(own.scan ? { by: own.kind, one: Boolean(flags.token) } : {}), matched: /^Matches/.test(checked.termix), until: Date.now() + QUOTE_MS }; save(s);
+    return { status: "confirm-required", ...base, pay: `${shown(pick.accept.amount)} ${tokenName(pick.accept.asset)}`, fromWallet: pick.from, ...(own.scan ? { wallet: NAMES[own.kind] } : {}), spentTodayUsd: usd(spentToday(s)), dailyLimitUsd: MAX_USD_PER_DAY, validMinutes: 10, ...(lost ? { warning: `An earlier payment was made but its answer was lost: ${lost.id}. Try first: ${cmd(`recover ${lost.id}`)}` } : {}), next: `Nothing is paid yet. Show the user what they get, the amount, the token and the full receiving address. Only after a clear yes: ${cmd(`pay ${code}`)}  Allow the command ${own.scan ? `9 minutes. It opens a page with a code; the user scans it with their phone and confirms in ${NAMES[own.kind]}.` : "7 minutes."}` };
   });
 }
 async function cmdCheck() {
@@ -338,7 +379,8 @@ async function cmdPay() {
     if (!q) throw new Stop("no_quote", "No open price check with this code. Each code works once. Run check or buy again.", { openPayments: open(s) });
     delete s.quotes[code]; save(s);
     if (q.until < Date.now()) throw new Stop("quote_expired", "The price check is older than 10 minutes. Run it again.");
-    const product = PRODUCTS[q.key], price = micros(q.amount); mayPay(s, product, price);
+    const product = PRODUCTS[q.key], price = micros(q.amount), own = choice(); mayPay(s, product, price);
+    if ((own.scan ? own.kind : undefined) !== q.by) throw new Stop("wallet_changed", "The wallet was changed after the price check. Nothing was paid. Run the price check again.");
     const up = q.upload ? readUpload(q.upload.path) : null;
     if (up && up.info.sha256 !== q.upload.sha256) throw new Stop("file_changed", "The file changed after the user agreed. Nothing was sent or paid.");
     const url = fixedUrl(product, q.url), live = await liveTerms(product, url, q.upload?.sha256);
@@ -346,24 +388,30 @@ async function cmdPay() {
     const l = await listing(product, live.options), same = l.options.filter((a) => low(a.asset) === q.asset && String(a.amount) === q.amount);
     if (!same.length) throw new Stop("terms_changed", "The price changed after the user agreed. Nothing was paid. Run the price check again.");
     if (q.matched && !/^Matches/.test(l.termix)) throw new Stop("listing_lost", `At the price check it matched the TermiX listing, but now: ${l.termix} Nothing was paid. Run the price check again and ask the user.`);
-    const p = await preview(live.terms, [same[0]]), o = p.options.find((x) => x.ready);
-    if (!o) throw new Stop("wallet_not_ready", "The wallet cannot sign this now. Nothing was paid.", { walletSays: p.says });
+    const p = q.by ? null : await preview(live.terms, [same[0]]), o = p?.options.find((x) => x.ready);
+    if (p && !o) throw new Stop("wallet_not_ready", "The wallet cannot sign this now. Nothing was paid.", { walletSays: p.says });
     mkdirSync(USED, { recursive: true, mode: 0o700 }); // second safeguard besides the lock: this file can be made only once per code
     try { writeFileSync(join(USED, code), "", { flag: "wx", mode: 0o600 }); } catch (e) { throw e.code === "EEXIST" ? new Stop("no_quote", "This code was already used.", { openPayments: open(load()) }) : new Stop("cannot_write", `${USED} cannot be written (${e.code}). Nothing was paid.`); }
-    const signed = await baw(["x402-payment", "sign", "--paymentId", p.paymentId, "--selectedIndex", String(o.index)]);
-    if (low(signed.paymentHeaderName) !== "payment-signature") throw new Stop("wallet_error", "The wallet returned an unexpected kind of payment. It was not sent.");
-    const auth = readSigned(signed.paymentHeaderValue, same[0], o.from), header = onlyPayment(signed.paymentHeaderValue);
-    const payment = { id: randomBytes(4).toString("hex"), at: new Date().toISOString(), key: q.key, group: product.group, name: product.name, url, price: `${shown(q.amount)} ${tokenName(q.asset)}`, micros: price, asset: q.asset, ...auth, status: "sent", receipt: randomBytes(24).toString("hex"), ...(q.upload ? { upload: { path: q.upload.path, sha256: q.upload.sha256 } } : {}) };
+    let a = same[0], value, from, phone = null, end = "stopped"; try {
+    if (q.by) { phone = await byPhone({ kind: q.by, key: q.key, options: [a, ...l.options.filter((x) => x !== a && low(x.asset) !== low(a.asset) && micros(x.amount) === price && !q.one)], resource: live.terms.resource }); ({ a, value, from } = phone); }
+    else {
+      const signed = await baw(["x402-payment", "sign", "--paymentId", p.paymentId, "--selectedIndex", String(o.index)]);
+      if (low(signed.paymentHeaderName) !== "payment-signature") throw new Stop("wallet_error", "The wallet returned an unexpected kind of payment. It was not sent.");
+      value = signed.paymentHeaderValue; from = o.from;
+    }
+    const auth = readSigned(value, a, from), header = onlyPayment(value);
+    const payment = { id: randomBytes(4).toString("hex"), at: new Date().toISOString(), key: q.key, group: product.group, name: product.name, url, price: `${shown(a.amount)} ${tokenName(a.asset)}`, micros: price, asset: low(a.asset), ...auth, status: "sent", receipt: randomBytes(24).toString("hex"), ...(q.upload ? { upload: { path: q.upload.path, sha256: q.upload.sha256 } } : {}) };
     if (!lockIsMine()) throw new Stop("busy", "This command was asleep for too long and another one took over. What was signed was not sent, so nothing was paid.", { openPayments: open(load()) });
     s.payments.push(payment); save(s); // written down before it is sent
     console.error(text({ status: "sending", paymentId: payment.id, ifThisStops: `Do not pay again. Run: recover ${payment.id}` }));
     try {
       const r = await send(url, { method: product.method, body: up?.bytes, ms: 120_000, headers: { "PAYMENT-SIGNATURE": header, ...(up ? { "content-type": "application/zip" } : {}), [product.receipt]: payment.receipt } });
-      return finish(s, payment, r);
+      const done = finish(s, payment, r); end = done.status; return done;
     } catch (e) {
-      payment.status = "unclear"; try { record(s, payment); } catch {}
+      end = payment.status = "unclear"; try { record(s, payment); } catch {}
       return { status: "unclear", paymentId: payment.id, what: payment.name, reason: `The connection broke after the payment was sent (${e.message}). The money may have moved.`, next: `Do NOT pay again. Run: ${cmd(`recover ${payment.id}`)}` };
     }
+    } finally { await phone?.tell(end); } // the phone shows how it ended
   });
 }
 async function cmdRecover() {
@@ -435,18 +483,26 @@ async function cmdList() {
   }));
   return { status: "ok", apis, payTo: PAY_TO, validPasses: s.passes.filter((p) => !(Date.parse(p.expiresAt) <= Date.now())).length, openPayments: open(s), unanswered: s.payments.filter((p) => p.status === "paid-no-answer" && Date.now() - Date.parse(p.at) < 7 * 86400_000).map((p) => ({ paymentId: p.id, what: p.name, paid: p.price, at: p.at })), next: "These commands only show the price. Nothing is paid until the user agrees and pay is run." };
 }
-function showPage(href) { // only ever the checked sign-in page on binance.com
+function showPage(href) { // only ever the checked sign-in page on binance.com, or this tool's own page for the phone
   const [file, args] = process.platform === "win32" ? ["rundll32.exe", ["url.dll,FileProtocolHandler", href]] : process.platform === "darwin" ? ["open", [href]] : ["xdg-open", [href]];
   try { spawn(file, args, { detached: true, stdio: "ignore" }).on("error", () => {}).unref(); return true; } catch { return false; }
 }
 async function cmdWallet() {
-  const [what, id] = words;
+  const [what, id] = words, own = choice();
+  if (what === "use") { if (!Object.hasOwn(NAMES, id || "")) throw new Stop("bad_input", "Use wallet use binance, wallet use okx or wallet use bitget."); return locked(async () => { if (own.kind !== id) choose(id); return { status: "ok", kind: id, name: NAMES[id], next: WALLETS.includes(id) ? "Nothing to sign in to. Each payment shows a code to scan with the phone. Run the price check again." : cmd("wallet connect") }; }); }
+  if (own.scan) { // these wallets stay on the phone: there is no sign-in on this computer, and no address is known here
+    const state = { status: "ok", wallet: "READY", kind: own.kind, name: NAMES[own.kind], address: null };
+    if (!what || what === "status" || what === "address") return state; if (what === "connect") return { ...state, next: "Nothing to sign in to. Each payment shows a code to scan with the phone. Run the price check again." };
+    if (what === "disconnect") return locked(async () => { rmSync(CHOICE, { force: true }); return { status: "ok", wallet: "UNCONNECTED", next: "This computer has forgotten the wallet. To pay again: wallet use binance, okx or bitget." }; });
+    throw new Stop("bad_input", "This wallet needs no such step. Use wallet, wallet use <binance|okx|bitget>, wallet address or wallet disconnect.");
+  }
   if (!what || what === "status") return { status: "ok", wallet: await walletStatus() };
   const connected = { status: "ok", wallet: "CONNECTED", next: "Run the price check again to get a payment code." };
   if (what === "address") { const found = [...new Set((JSON.stringify(await baw(["wallet", "address"])).match(/0x[0-9a-fA-F]{40}(?![0-9a-fA-F])/g) || []).map((x) => x.toLowerCase()))]; return { status: "ok", address: found.length === 1 ? found[0] : null }; }
   if (what === "disconnect") { // ends the sign-in on this computer only; the money stays in the user's wallet
     let failed, sure = true; try { sure = !/UNCONFIRMED/.test(JSON.stringify(await baw(["auth", "signout"])) || ""); } catch (e) { if (e.code === "wallet_missing") throw e; failed = e; }
     let st = "UNCONNECTED"; try { st = await walletStatus(); } catch (e) { if (failed) throw failed; } if (st === "CONNECTED" || (failed && st !== "UNCONNECTED")) throw failed || new Stop("wallet_error", "The wallet is still signed in.");
+    rmSync(CHOICE, { force: true });
     return { status: "ok", wallet: "UNCONNECTED", ...(sure ? {} : { warning: "Signed out on this computer, but Binance did not confirm it. The user should look at the sign-ins in the Binance App." }), next: `To pay again, sign in again: ${cmd("wallet connect")}` };
   }
   if (what === "connect") {
@@ -473,12 +529,12 @@ async function cmdWallet() {
     if (r.status === "PAIRING_REQUIRED") return { status: "pairing-code-needed", signInFrom: { device: r.os ?? null, ip: r.ip ?? null, location: r.location ?? null }, attemptsLeft: r.attemptsLeft ?? null, next: `Show the user the device, IP and location. If they do not recognise them, stop. If they do, ask for the pairing code in the Binance App, then: ${cmd(`wallet verify ${id} --code <code>`)}` };
     return ["SUCCESS", "CONNECTED", "ALREADY_CONNECTED"].includes(r.status) ? connected : { status: "unknown", wallet: r.status ?? null, next: cmd("wallet status") };
   }
-  throw new Stop("bad_input", "Use wallet, wallet address, wallet connect, wallet disconnect or wallet verify <id> [--code <code>].");
+  throw new Stop("bad_input", "Use wallet, wallet use <binance|okx|bitget>, wallet address, wallet connect, wallet disconnect or wallet verify <id> [--code <code>].");
 }
-const cmdLimits = async () => { const s = load(); return { status: "ok", dailyLimitUsd: MAX_USD_PER_DAY, spentTodayUsd: usd(spentToday(s)), day: `${today()} UTC`, mostPerPaymentUsd: Object.fromEntries(Object.values(PRODUCTS).map((p) => [p.command, p.maxUsd])), note: "Fixed in this tool; no command changes them. They stop mistakes, not someone who edits the files. The user sets the hard limit in the Binance App." }; };
+const cmdLimits = async () => { const s = load(); return { status: "ok", dailyLimitUsd: MAX_USD_PER_DAY, spentTodayUsd: usd(spentToday(s)), day: `${today()} UTC`, mostPerPaymentUsd: Object.fromEntries(Object.values(PRODUCTS).map((p) => [p.command, p.maxUsd])), note: "Fixed in this tool; no command changes them. They stop mistakes, not someone who edits the files. The user sets the hard limit in the Binance App. With OKX Wallet or Bitget Wallet, every payment is confirmed on the phone." }; };
 const cmdPayments = async () => ({ status: "ok", payments: load().payments.map(({ id, at, name, price, status, tx, from }) => ({ paymentId: id, at, what: name, price, status, tx, fromWallet: from })) });
 const cmdPasses = async () => ({ status: "ok", passes: savedPasses().map(({ pass, ...p }) => ({ ...p, valid: !(Date.parse(p.expiresAt) <= Date.now()), ...(flags.reveal ? { pass, header: "X-API-KEY", baseUrl: `${DATA_PASS}/v2`, stream: `${DATA_PASS.replace("https", "wss")}/stream` } : {}) })) });
-const cmdHelp = async () => ({ status: "ok", commands: { list: "the APIs, prices now", check: "price check: is the official TermiX skills package safe right now", "check --file <file.skill>": "price check: check a package from this computer", "check --sha256 <hash>": "price check: look up a package by its hash", "buy <1|3|7>": "price check: On-chain Data Pass for 1, 3 or 7 days", "pay <code>": "pay, after the user said yes", "recover <paymentId>": "after a broken payment: get the answer or find out if money moved; never pays", "get v2/... [--query k=v] [--ids a,b] [--body json] [--body-file file]": "query with a bought pass, no extra payment", "passes [--reveal]": "bought passes", payments: "what was paid", limits: "spending limits", "wallet [connect | verify <id> [--code <code>]]": "Binance Agentic Wallet" }, option: "--token USD1 or --token U picks the token in a price check" });
+const cmdHelp = async () => ({ status: "ok", commands: { list: "the APIs, prices now", check: "price check: is the official TermiX skills package safe right now", "check --file <file.skill>": "price check: check a package from this computer", "check --sha256 <hash>": "price check: look up a package by its hash", "buy <1|3|7>": "price check: On-chain Data Pass for 1, 3 or 7 days", "pay <code>": "pay, after the user said yes", "recover <paymentId>": "after a broken payment: get the answer or find out if money moved; never pays", "get v2/... [--query k=v] [--ids a,b] [--body json] [--body-file file]": "query with a bought pass, no extra payment", "passes [--reveal]": "bought passes", payments: "what was paid", limits: "spending limits", "wallet use <binance|okx|bitget>": "which wallet pays; it is remembered", "wallet [connect | verify <id> [--code <code>]]": "Binance Agentic Wallet" }, option: "--token USD1 or --token U picks the token in a price check" });
 
 const COMMANDS = { list: cmdList, check: cmdCheck, buy: cmdBuy, pay: cmdPay, recover: cmdRecover, get: cmdGet, passes: cmdPasses, payments: cmdPayments, limits: cmdLimits, wallet: cmdWallet, help: cmdHelp };
 try {

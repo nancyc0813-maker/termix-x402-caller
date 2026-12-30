@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, beforeEach } from "node:test";
 import { fileURLToPath } from "node:url";
+import { meet, relay } from "./phone.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const SCRIPT = join(here, "../skills/termix-x402-caller/scripts/x402.mjs"), BAW = join(here, "fake-baw.mjs");
@@ -18,6 +19,7 @@ export const accept = (path, o = {}) => ({ scheme: "exact", network: "eip155:56"
 let server;
 before(async () => {
   server = createServer((q, r) => {
+    if (q.url.startsWith("/x/scan/")) { let b = ""; q.on("data", (d) => (b += d)); q.on("end", async () => { const [code, v] = await meet(q.method, q.url, q.headers["x-scan-key"], b); r.writeHead(code, { "content-type": "application/json" }); r.end(JSON.stringify(v)); }); return; }
     t.hits.push(q.url); const parts = []; q.on("data", (d) => parts.push(d)); q.on("end", () => {
       const body = Buffer.concat(parts), u = new URL(q.url, t.base), m = t.m, json = (c, v, h = {}) => { r.writeHead(c, { "content-type": "application/json", ...h }); r.end(typeof v === "string" ? v : JSON.stringify(v)); };
       if (u.pathname === "/market/lookup") {
@@ -28,6 +30,7 @@ before(async () => {
       if (u.pathname.startsWith("/rpc/")) { // two nodes; the chain only knows payments that were really sent to it
         const node = Number(u.pathname.slice(5)), pick = (v) => (Array.isArray(v) ? v[node] : v), moved = pick(m.moved), c = JSON.parse(body); if (moved === null) return json(500, {});
         const at = pick(m.chainTime) ?? Math.floor(Date.now() / 1000); if (c.method === "eth_getBlockByNumber") return json(200, { result: { number: "0x64", timestamp: "0x" + at.toString(16) } });
+        if (c.method === "eth_call" && c.params[0].data.startsWith("0x70a08231")) return m.balance === null ? json(500, {}) : json(200, { result: "0x" + (m.balance?.[c.params[0].to] ?? 10n ** 19n).toString(16).padStart(64, "0") });
         const right = c.method === "eth_call" && c.params[1] === "0x64" && c.params[0].to === USD1.toLowerCase() && t.paid.some((p) => p.auth && c.params[0].data === "0xe94a0102" + p.auth.from.slice(2).padStart(64, "0") + p.auth.nonce.slice(2));
         return right ? json(200, { result: "0x" + (moved ? "1" : "0").padStart(64, "0") }) : json(200, { error: { message: "execution reverted" } });
       }
@@ -52,7 +55,7 @@ before(async () => {
   await new Promise((d) => server.listen(0, "127.0.0.1", d)); t.base = `http://127.0.0.1:${server.address().port}`;
 });
 const clean = () => { if (t.home) rmSync(t.home, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 }); };
-beforeEach(() => { clean(); t.home = mkdtempSync(join(tmpdir(), "x402-")); t.m = { listed: true, moved: false }; t.paid = []; t.sold = new Set(); t.asked = []; t.hits = []; t.unpaidBytes = 0; });
+beforeEach(() => { clean(); t.home = mkdtempSync(join(tmpdir(), "x402-")); t.m = { listed: true, moved: false }; t.paid = []; t.sold = new Set(); t.asked = []; t.hits = []; Object.assign(relay, { rooms: new Map(), life: 360_000, down: false, spoil: null, log: [] }); t.unpaidBytes = 0; });
 after(() => { server.closeAllConnections(); server.close(); clean(); });
 
 export function start(args, wallet = "ok", env = {}) {
